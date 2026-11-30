@@ -12,13 +12,13 @@
   ];
 
   const WEEKDAYS = [
-    { key: 'mon', label: '月', full: '月曜日' },
-    { key: 'tue', label: '火', full: '火曜日' },
-    { key: 'wed', label: '水', full: '水曜日' },
-    { key: 'thu', label: '木', full: '木曜日' },
-    { key: 'fri', label: '金', full: '金曜日' },
-    { key: 'sat', label: '土', full: '土曜日' },
-    { key: 'sun', label: '日', full: '日曜日' }
+    { key: 'mon', label: '月', full: '月曜日', isWeekday: true },
+    { key: 'tue', label: '火', full: '火曜日', isWeekday: true },
+    { key: 'wed', label: '水', full: '水曜日', isWeekday: true },
+    { key: 'thu', label: '木', full: '木曜日', isWeekday: true },
+    { key: 'fri', label: '金', full: '金曜日', isWeekday: true },
+    { key: 'sat', label: '土', full: '土曜日', isWeekday: false },
+    { key: 'sun', label: '日', full: '日曜日', isWeekday: false }
   ];
 
   const TIMINGS = [
@@ -28,7 +28,7 @@
     { key: 'snack', label: '☕ 間食・その他' }
   ];
 
-  // カロリー・栄養価算出の共通ルール（検索情報＋日本食品標準成分表ベース）
+  // カロリー・栄養価算出の共通ルール
   const NUTRITION_SYSTEM_RULE = [
     'あなたは日本の食事・外食・栄養価に詳しい管理栄養士です。',
     '外食チェーン（サイゼリヤ、吉野家、マック等）・コンビニ商品・ラーメン（二郎系ラーメン等）・一般的な家庭料理について、公式栄養成分や一般的な1人前の実態データ、および文部科学省「日本食品標準成分表（八訂）」を基準に現実的で納得感のある大まかなカロリー(kcal)とPFC(g)を算出してください。',
@@ -46,14 +46,19 @@
       goalOffset: 0,
       useManualTarget: false,
       manualTarget: 2000,
-      dinnerRatio: 40
+      dinnerRatio: 40,
+      // クロスバイク通勤設定（片道 8.5km / 30分）
+      commuteDistanceKm: 8.5,
+      commuteMinutes: 30,
+      commuteAutoWeekday: true
     },
     pantry: [],
     weeklyMenu: WEEKDAYS.reduce((acc, d) => {
       acc[d.key] = { name: '', ingredients: '', calories: 0, p: 0, f: 0, c: 0, breakdown: [], excluded: false };
       return acc;
     }, {}),
-    dailyLogs: {}, // { 'YYYY-MM-DD': [ { id, timing, name, calories, p, f, c, breakdown, photo, fromMenuDay } ] }
+    dailyLogs: {},   // { 'YYYY-MM-DD': [ { id, timing, name, calories, p, f, c, breakdown, photo, fromMenuDay } ] }
+    commuteLogs: {}, // { 'YYYY-MM-DD': 'round' | 'oneway' | 'none' }
     weightHistory: [] // [ { date: 'YYYY-MM-DD', weight: 65.0 } ]
   });
 
@@ -73,6 +78,17 @@
     const m = String(d.getMonth() + 1).padStart(2, '0');
     const day = String(d.getDate()).padStart(2, '0');
     return `${y}-${m}-${day}`;
+  }
+
+  function parseDateStr(dateStr) {
+    const [y, m, d] = dateStr.split('-').map(Number);
+    return new Date(y, (m || 1) - 1, d || 1);
+  }
+
+  function isWeekdayDate(dateStr) {
+    const dt = parseDateStr(dateStr);
+    const day = dt.getDay(); // 0=Sun, 6=Sat
+    return day >= 1 && day <= 5;
   }
 
   function getCurrentWeekMap() {
@@ -109,6 +125,7 @@
         profile: { ...base.profile, ...(parsed.profile || {}) },
         weeklyMenu: { ...base.weeklyMenu, ...(parsed.weeklyMenu || {}) },
         dailyLogs: parsed.dailyLogs || {},
+        commuteLogs: parsed.commuteLogs || {},
         pantry: Array.isArray(parsed.pantry) ? parsed.pantry : [],
         weightHistory: Array.isArray(parsed.weightHistory) ? parsed.weightHistory : []
       };
@@ -136,19 +153,74 @@
     }
   }
 
-  // ================= カロリー＆PFC計算 =================
-  function calcMetrics() {
+  // ================= 自転車通勤＆カロリー＆PFC計算 =================
+  // 国立健康・栄養研究所「身体活動のメッツ（METs）表」に基づく速度別METs推定
+  function estimateCyclingMets(speedKmh) {
+    if (speedKmh < 13) return 4.0;
+    if (speedKmh < 16) return 5.8;
+    if (speedKmh < 19.3) return 6.8; // 8.5km / 30分 = 17.0km/h → 6.8 METs
+    if (speedKmh < 22.5) return 8.0;
+    return 10.0;
+  }
+
+  function getCommuteSpec() {
+    const p = state.profile;
+    const distKm = Math.max(0.5, Number(p.commuteDistanceKm) || 8.5);
+    const mins = Math.max(5, Number(p.commuteMinutes) || 30);
+    const hoursOneWay = mins / 60;
+    const speedKmh = +(distKm / hoursOneWay).toFixed(1);
+    const grossMets = estimateCyclingMets(speedKmh);
+    // 1日のTDEE（基礎代謝×活動係数）に上乗せするため、安静時代謝(1.0 METs)を除いた純増分(Net METs)で算出
+    const netMets = Math.max(1.0, +(grossMets - 1.0).toFixed(1));
+    const weight = Math.max(20, Number(p.weight) || 65);
+    const onewayCal = Math.round(netMets * weight * hoursOneWay * 1.05);
+    const roundCal = Math.round(netMets * weight * (hoursOneWay * 2) * 1.05);
+
+    return {
+      distKm,
+      mins,
+      speedKmh,
+      grossMets,
+      netMets,
+      onewayCal,
+      roundCal
+    };
+  }
+
+  function getCommuteModeForDate(dateStr) {
+    const saved = state.commuteLogs[dateStr];
+    if (saved === 'round' || saved === 'oneway' || saved === 'none') {
+      return saved;
+    }
+    const autoOn = state.profile.commuteAutoWeekday !== false;
+    return (autoOn && isWeekdayDate(dateStr)) ? 'round' : 'none';
+  }
+
+  function getCommuteCaloriesForDate(dateStr) {
+    const mode = getCommuteModeForDate(dateStr);
+    const spec = getCommuteSpec();
+    if (mode === 'round') return spec.roundCal;
+    if (mode === 'oneway') return spec.onewayCal;
+    return 0;
+  }
+
+  function calcMetrics(dateStr = selectedDateStr) {
     const p = state.profile;
     const base = 10 * p.weight + 6.25 * p.height - 5 * p.age;
     const bmr = Math.round(p.gender === 'male' ? base + 5 : base - 161);
     const tdee = Math.round(bmr * p.activity);
-    const autoTarget = Math.max(1200, tdee + Number(p.goalOffset));
-    const target = p.useManualTarget ? Math.max(1000, Number(p.manualTarget) || autoTarget) : autoTarget;
+    const autoBaseTarget = Math.max(1200, tdee + Number(p.goalOffset));
+    const baseTarget = p.useManualTarget ? Math.max(1000, Number(p.manualTarget) || autoBaseTarget) : autoBaseTarget;
+
+    const commuteCal = getCommuteCaloriesForDate(dateStr);
+    const target = baseTarget + commuteCal;
+
+    // 参考PFCバランス (P:20%, F:25%, C:55%)
     const targetP = Math.round((target * 0.2) / 4);
     const targetF = Math.round((target * 0.25) / 9);
     const targetC = Math.round((target * 0.55) / 4);
-    const dinnerGuide = Math.round((target * (p.dinnerRatio || 40)) / 100);
-    return { bmr, tdee, target, targetP, targetF, targetC, dinnerGuide };
+    const dinnerGuide = Math.round((baseTarget * (p.dinnerRatio || 40)) / 100);
+    return { bmr, tdee, baseTarget, commuteCal, target, targetP, targetF, targetC, dinnerGuide };
   }
 
   // ================= UI ヘルパー =================
@@ -186,6 +258,100 @@
       ? `https://www.google.com/search?q=${encodeURIComponent('site:eiyoukeisan.com ' + q)}`
       : 'https://www.eiyoukeisan.com/';
     window.open(url, '_blank', 'noopener,noreferrer');
+  }
+
+  // ================= 自転車通勤UIの動的注入（index.html編集不要） =================
+  function ensureCommuteUI() {
+    // 1. 「食事管理」タブ内にその日の自転車通勤チェックボックスカードを挿入
+    if (!$('#commute-toggle-card')) {
+      const card = document.createElement('div');
+      card.id = 'commute-toggle-card';
+      card.style.cssText = [
+        'background:#f0fdf4',
+        'border:1px solid #bbf7d0',
+        'border-radius:14px',
+        'padding:11px 13px',
+        'margin:10px 0 12px',
+        'display:flex',
+        'align-items:center',
+        'justify-content:space-between',
+        'gap:10px'
+      ].join(';');
+
+      card.innerHTML = `
+        <label style="display:flex;align-items:center;gap:10px;cursor:pointer;flex:1;min-width:0;">
+          <input type="checkbox" id="chk-daily-commute" style="width:20px;height:20px;accent-color:#059669;flex-shrink:0;cursor:pointer;" />
+          <div style="min-width:0;">
+            <div style="font-size:13px;font-weight:700;color:#065f46;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <span>🚲 自転車通勤の消費を追加</span>
+              <span id="commute-cal-pill" style="background:#059669;color:#fff;font-size:11px;padding:1px 7px;border-radius:999px;">+0 kcal</span>
+            </div>
+            <div id="commute-desc-text" style="font-size:11px;color:#047857;margin-top:2px;">往復 17.0km（60分・クロスバイク）</div>
+          </div>
+        </label>
+        <div id="commute-trip-toggle" style="display:flex;background:#dcfce7;border-radius:8px;padding:2px;flex-shrink:0;">
+          <button type="button" data-trip="round" style="border:none;border-radius:6px;padding:4px 8px;font-size:11px;font-weight:700;cursor:pointer;">往復</button>
+          <button type="button" data-trip="oneway" style="border:none;border-radius:6px;padding:4px 8px;font-size:11px;font-weight:700;cursor:pointer;">片道</button>
+        </div>
+      `;
+
+      const linkedBox = $('#linked-dinner-box');
+      if (linkedBox && linkedBox.parentNode) {
+        linkedBox.parentNode.insertBefore(card, linkedBox);
+      } else {
+        const mealSections = $('#daily-meal-sections');
+        if (mealSections && mealSections.parentNode) {
+          mealSections.parentNode.insertBefore(card, mealSections);
+        }
+      }
+    }
+
+    // 2. 「食材・設定」タブ内にクロスバイク通勤の詳細設定ブロックを挿入
+    if (!$('#commute-settings-box')) {
+      const dinnerRatioEl = $('#prof-dinner-ratio');
+      const targetAnchor = dinnerRatioEl ? dinnerRatioEl.closest('.card, .settings-card, section, div') : null;
+      const box = document.createElement('div');
+      box.id = 'commute-settings-box';
+      box.style.cssText = [
+        'background:#f8fafc',
+        'border:1px solid #e2e8f0',
+        'border-radius:12px',
+        'padding:12px',
+        'margin-top:12px'
+      ].join(';');
+
+      box.innerHTML = `
+        <div style="font-size:14px;font-weight:700;color:#0f172a;margin-bottom:4px;">🚲 クロスバイク通勤の消費カロリー設定</div>
+        <div style="font-size:11px;color:#64748b;line-height:1.45;margin-bottom:10px;">
+          「食事管理」タブの☑️チェックと連動し、自転車に乗った日だけ目標カロリーに消費分を自動加算します。（※別加算するため、上の活動レベルは「低い 1.375」が目安です）
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:10px;">
+          <div>
+            <label style="display:block;font-size:11px;font-weight:600;color:#475569;margin-bottom:3px;">片道の距離 (km)</label>
+            <input type="number" id="prof-commute-dist" step="0.1" min="0.5" max="100" style="width:100%;padding:8px;border:1px solid #cbd5e1;border-radius:8px;font-size:14px;box-sizing:border-box;" />
+          </div>
+          <div>
+            <label style="display:block;font-size:11px;font-weight:600;color:#475569;margin-bottom:3px;">片道の時間 (分)</label>
+            <input type="number" id="prof-commute-mins" step="1" min="5" max="300" style="width:100%;padding:8px;border:1px solid #cbd5e1;border-radius:8px;font-size:14px;box-sizing:border-box;" />
+          </div>
+        </div>
+        <label style="display:flex;align-items:center;gap:8px;font-size:12px;font-weight:600;color:#1e293b;cursor:pointer;margin-bottom:8px;">
+          <input type="checkbox" id="prof-commute-auto-weekday" style="width:17px;height:17px;accent-color:#059669;" />
+          <span>平日（月〜金）は最初から☑️（往復）を入れる</span>
+        </label>
+        <div id="commute-calc-preview" style="font-size:12px;color:#065f46;background:#ecfdf5;padding:8px 10px;border-radius:8px;line-height:1.5;"></div>
+      `;
+
+      if (targetAnchor && targetAnchor.parentNode) {
+        targetAnchor.parentNode.insertBefore(box, targetAnchor.nextSibling);
+      } else {
+        const apiInput = $('#input-api-key');
+        const apiCard = apiInput ? apiInput.closest('.card, .settings-card, section, div') : null;
+        if (apiCard && apiCard.parentNode) {
+          apiCard.parentNode.insertBefore(box, apiCard);
+        }
+      }
+    }
   }
 
   // ================= 画像リサイズ =================
@@ -426,7 +592,6 @@
       let res = await requestGenerateContent(apiKey, modelId, parts, useSearch, parserMode === 'json');
       let usedSearchActually = useSearch;
 
-      // 無料枠でWeb検索(google_search)が429または400で弾かれた場合、同じモデルの標準AIモード(検索なし)で即再試行
       if (!res.ok && useSearch && (res.status === 429 || res.status === 400)) {
         res = await requestGenerateContent(apiKey, modelId, parts, false, parserMode === 'json');
         usedSearchActually = false;
@@ -544,13 +709,13 @@ BREAKDOWN:
     }
   }
 
-  // 2. テキスト料理名からWeb検索＋AI推定で大まかなカロリー・PFCを算出
+  // 2. テキスト料理名からAI推定で大まかなカロリー・PFCを算出
   async function estimateNutritionFromText(dishName) {
     if (!dishName.trim()) {
       showToast('先に料理名・食べたものを入力してください');
       return null;
     }
-    setLoading(true, `「${dishName.trim()}」のカロリーをAI検索・計算中...`);
+    setLoading(true, `「${dishName.trim()}」のカロリーをAI計算中...`);
     try {
       const prompt = `以下の食事・メニューについて、公式栄養成分や一般的な1人前の栄養価をもとに、大まかで実用的なカロリー(kcal)とPFC(g)を算出してください。
 
@@ -772,6 +937,7 @@ ${NUTRITION_SYSTEM_RULE}
 
   // ================= レンダリング =================
   function renderAll() {
+    ensureCommuteUI();
     renderMealsTab();
     renderMenuTab();
     renderHistoryTab();
@@ -803,7 +969,7 @@ ${NUTRITION_SYSTEM_RULE}
       c: acc.c + (Number(m.c) || 0)
     }), { cal: 0, p: 0, f: 0, c: 0 });
 
-    const { target, targetP, targetF, targetC } = calcMetrics();
+    const { baseTarget, commuteCal, target, targetP, targetF, targetC } = calcMetrics(selectedDateStr);
     const remaining = target - totals.cal;
     const pct = target > 0 ? Math.round((totals.cal / target) * 100) : 0;
 
@@ -830,6 +996,44 @@ ${NUTRITION_SYSTEM_RULE}
     $('#p-bar').style.width = `${Math.min(100, (totals.p / Math.max(1, targetP)) * 100)}%`;
     $('#f-bar').style.width = `${Math.min(100, (totals.f / Math.max(1, targetF)) * 100)}%`;
     $('#c-bar').style.width = `${Math.min(100, (totals.c / Math.max(1, targetC)) * 100)}%`;
+
+    // 自転車通勤チェックボックスUIの更新
+    const commuteMode = getCommuteModeForDate(selectedDateStr);
+    const isCommuteOn = commuteMode !== 'none';
+    const spec = getCommuteSpec();
+    const chkCommute = $('#chk-daily-commute');
+    const pillCommute = $('#commute-cal-pill');
+    const descCommute = $('#commute-desc-text');
+    const tripWrap = $('#commute-trip-toggle');
+    const commuteCard = $('#commute-toggle-card');
+
+    if (chkCommute && pillCommute && descCommute && tripWrap && commuteCard) {
+      chkCommute.checked = isCommuteOn;
+      commuteCard.style.background = isCommuteOn ? '#f0fdf4' : '#f8fafc';
+      commuteCard.style.borderColor = isCommuteOn ? '#86efac' : '#e2e8f0';
+
+      if (isCommuteOn) {
+        const isRound = commuteMode === 'round';
+        const dispDist = isRound ? (spec.distKm * 2).toFixed(1) : spec.distKm.toFixed(1);
+        const dispMins = isRound ? spec.mins * 2 : spec.mins;
+        pillCommute.textContent = `+${commuteCal.toLocaleString()} kcal`;
+        pillCommute.style.background = '#059669';
+        descCommute.textContent = `${isRound ? '往復' : '片道'} ${dispDist}km（${dispMins}分・時速${spec.speedKmh}km） / 基本${baseTarget.toLocaleString()}kcalに加算中`;
+        descCommute.style.color = '#047857';
+      } else {
+        pillCommute.textContent = `OFF (+0 kcal)`;
+        pillCommute.style.background = '#94a3b8';
+        descCommute.textContent = `チェックを入れると往復 +${spec.roundCal.toLocaleString()} kcal（片道 +${spec.onewayCal.toLocaleString()} kcal）を加算`;
+        descCommute.style.color = '#64748b';
+      }
+
+      tripWrap.style.opacity = isCommuteOn ? '1' : '0.45';
+      tripWrap.querySelectorAll('[data-trip]').forEach(btn => {
+        const active = (commuteMode === btn.dataset.trip) || (!isCommuteOn && btn.dataset.trip === 'round');
+        btn.style.background = active && isCommuteOn ? '#059669' : 'transparent';
+        btn.style.color = active && isCommuteOn ? '#ffffff' : '#065f46';
+      });
+    }
 
     const linkedBox = $('#linked-dinner-box');
     const menuItem = dayInfo ? state.weeklyMenu[dayInfo.key] : null;
@@ -937,7 +1141,7 @@ ${NUTRITION_SYSTEM_RULE}
 
   // --- タブ3: 推移・履歴 ---
   function renderHistoryTab() {
-    const { target } = calcMetrics();
+    const { baseTarget } = calcMetrics();
     const days = [];
     const today = new Date();
     for (let i = historyRange - 1; i >= 0; i--) {
@@ -948,16 +1152,19 @@ ${NUTRITION_SYSTEM_RULE}
       const p = logs.reduce((s, x) => s + (Number(x.p) || 0), 0);
       const f = logs.reduce((s, x) => s + (Number(x.f) || 0), 0);
       const c = logs.reduce((s, x) => s + (Number(x.c) || 0), 0);
+      const dayMetrics = calcMetrics(ds);
       days.push({
         dateStr: ds,
         label: `${dt.getMonth() + 1}/${dt.getDate()}`,
-        cal, p, f, c, logs
+        cal, p, f, c, logs,
+        dayTarget: dayMetrics.target,
+        commuteCal: dayMetrics.commuteCal
       });
     }
 
     const logged = days.filter(d => d.cal > 0);
     const avgCal = logged.length ? Math.round(logged.reduce((s, d) => s + d.cal, 0) / logged.length) : 0;
-    const hitCount = logged.filter(d => d.cal <= target * 1.08 && d.cal >= target * 0.75).length;
+    const hitCount = logged.filter(d => d.cal <= d.dayTarget * 1.08 && d.cal >= d.dayTarget * 0.75).length;
     const hitRate = logged.length ? Math.round((hitCount / logged.length) * 100) : 0;
     const avgP = logged.length ? (logged.reduce((s, d) => s + d.p, 0) / logged.length).toFixed(1) : 0;
     const avgF = logged.length ? (logged.reduce((s, d) => s + d.f, 0) / logged.length).toFixed(1) : 0;
@@ -966,21 +1173,21 @@ ${NUTRITION_SYSTEM_RULE}
     $('#stat-avg-cal').textContent = `${avgCal.toLocaleString()} kcal`;
     $('#stat-logged-days').textContent = `${logged.length} 日`;
     $('#stat-hit-rate').textContent = `${hitRate}%`;
-    $('#chart-target-legend').textContent = `破線: 目標 ${target} kcal`;
+    $('#chart-target-legend').textContent = `破線: 基本目標 ${baseTarget} kcal（自転車日は個別加算）`;
     $('#stat-avg-pfc').textContent = `平均PFC: P ${avgP}g / F ${avgF}g / C ${avgC}g`;
 
-    const maxVal = Math.max(target * 1.25, ...days.map(d => d.cal), 1000);
+    const maxVal = Math.max(baseTarget * 1.35, ...days.map(d => Math.max(d.cal, d.dayTarget)), 1000);
     const barW = historyRange === 7 ? 38 : 22;
     const gap = historyRange === 7 ? 10 : 6;
     const svgW = Math.max(320, days.length * (barW + gap) + 20);
     const chartH = 140;
-    const targetY = chartH - (target / maxVal) * (chartH - 20);
+    const targetY = chartH - (baseTarget / maxVal) * (chartH - 20);
 
     const barsSvg = days.map((d, idx) => {
       const x = 10 + idx * (barW + gap);
       const h = d.cal > 0 ? Math.max(4, (d.cal / maxVal) * (chartH - 20)) : 0;
       const y = chartH - h;
-      const color = d.cal > target * 1.05 ? '#ef4444' : '#059669';
+      const color = d.cal > d.dayTarget * 1.05 ? '#ef4444' : '#059669';
       return `
         <g>
           <rect x="${x}" y="${y}" width="${barW}" height="${h}" rx="5" fill="${color}" opacity="${d.cal ? 0.9 : 0.15}" />
@@ -1007,8 +1214,8 @@ ${NUTRITION_SYSTEM_RULE}
       logList.innerHTML = revLogged.map(d => `
         <div class="history-acc-item">
           <button type="button" class="history-acc-head" data-acc-toggle="acc-${d.dateStr}">
-            <span>${d.dateStr}</span>
-            <span>${d.cal.toLocaleString()} kcal（${d.logs.length}件）▾</span>
+            <span>${d.dateStr}${d.commuteCal > 0 ? ` 🚲+${d.commuteCal}` : ''}</span>
+            <span>${d.cal.toLocaleString()} / ${d.dayTarget.toLocaleString()} kcal（${d.logs.length}件）▾</span>
           </button>
           <div id="acc-${d.dateStr}" class="history-acc-body hidden">
             ${d.logs.map(m => `
@@ -1079,9 +1286,13 @@ ${NUTRITION_SYSTEM_RULE}
     }
 
     const p = state.profile;
-    const { bmr, tdee, target, dinnerGuide } = calcMetrics();
+    const { bmr, tdee, baseTarget, commuteCal, target, dinnerGuide } = calcMetrics(selectedDateStr);
+    const spec = getCommuteSpec();
+
     $('#settings-target-cal').textContent = target.toLocaleString();
-    $('#settings-bmr-tdee').textContent = `基礎代謝: ${bmr} kcal / 総消費: ${tdee} kcal`;
+    $('#settings-bmr-tdee').textContent = commuteCal > 0
+      ? `基礎代謝: ${bmr} / 総消費: ${tdee} + 🚲自転車 ${commuteCal} kcal`
+      : `基礎代謝: ${bmr} kcal / 総消費: ${tdee} kcal`;
 
     $('#prof-weight').value = p.weight;
     $('#prof-height').value = p.height;
@@ -1090,12 +1301,24 @@ ${NUTRITION_SYSTEM_RULE}
     $('#prof-activity').value = String(p.activity);
     $('#prof-goal').value = String(p.goalOffset);
     $('#prof-manual-toggle').checked = !!p.useManualTarget;
-    $('#prof-manual-cal').value = p.manualTarget || target;
+    $('#prof-manual-cal').value = p.manualTarget || baseTarget;
     $('#manual-cal-wrap').classList.toggle('hidden', !p.useManualTarget);
 
     $('#prof-dinner-ratio').value = p.dinnerRatio || 40;
     $('#dinner-ratio-label').textContent = `${p.dinnerRatio || 40}%`;
     $('#dinner-cal-guide').textContent = dinnerGuide;
+
+    // 自転車通勤設定欄の反映
+    if ($('#prof-commute-dist')) {
+      $('#prof-commute-dist').value = spec.distKm;
+      $('#prof-commute-mins').value = spec.mins;
+      $('#prof-commute-auto-weekday').checked = p.commuteAutoWeekday !== false;
+      $('#commute-calc-preview').innerHTML = `
+        現在の体重（${p.weight}kg）・平均時速 <strong>${spec.speedKmh} km/h</strong>（正味 ${spec.netMets} METs）で計算：<br>
+        ・<strong>往復（${(spec.distKm * 2).toFixed(1)}km / ${spec.mins * 2}分）：+${spec.roundCal.toLocaleString()} kcal</strong><br>
+        ・<strong>片道（${spec.distKm.toFixed(1)}km / ${spec.mins}分）：+${spec.onewayCal.toLocaleString()} kcal</strong>
+      `;
+    }
 
     const savedKey = getApiKey();
     const activeModel = (localStorage.getItem(MODEL_CACHE_STORAGE) || '').trim();
@@ -1277,6 +1500,8 @@ ${NUTRITION_SYSTEM_RULE}
 
   // ================= イベント登録 =================
   function bindEvents() {
+    ensureCommuteUI();
+
     const tabTitles = {
       meals: ['食事管理', 'AI検索＆成分表ベース計算'],
       menu: ['夕食献立（月〜日）', '手持ち食材から必要な曜日だけ作成'],
@@ -1307,6 +1532,27 @@ ${NUTRITION_SYSTEM_RULE}
       if (!btn) return;
       selectedDateStr = btn.dataset.date;
       renderMealsTab();
+    });
+
+    // 自転車通勤チェックボックス＆往復/片道切替
+    $('#chk-daily-commute').addEventListener('change', e => {
+      const checked = e.target.checked;
+      state.commuteLogs[selectedDateStr] = checked ? 'round' : 'none';
+      saveState();
+      renderAll();
+      const cal = getCommuteCaloriesForDate(selectedDateStr);
+      showToast(checked ? `自転車通勤（+${cal} kcal）を加算しました` : 'この日は自転車通勤をOFFにしました');
+    });
+
+    $('#commute-trip-toggle').addEventListener('click', e => {
+      const btn = e.target.closest('[data-trip]');
+      if (!btn) return;
+      const trip = btn.dataset.trip; // 'round' | 'oneway'
+      state.commuteLogs[selectedDateStr] = trip;
+      saveState();
+      renderAll();
+      const cal = getCommuteCaloriesForDate(selectedDateStr);
+      showToast(`自転車通勤（${trip === 'round' ? '往復' : '片道'} +${cal} kcal）に切り替えました`);
     });
 
     $('#linked-dinner-box').addEventListener('click', e => {
@@ -1529,13 +1775,13 @@ ${NUTRITION_SYSTEM_RULE}
 
     $('#btn-load-sample-history').addEventListener('click', () => {
       const today = new Date();
-      const { target } = calcMetrics();
+      const { baseTarget } = calcMetrics();
       for (let i = 1; i <= 6; i++) {
         const dt = new Date(today.getFullYear(), today.getMonth(), today.getDate() - i);
         const ds = formatDate(dt);
         if (!state.dailyLogs[ds] || state.dailyLogs[ds].length === 0) {
           const offset = (i % 3 - 1) * 140;
-          const total = Math.max(1300, target + offset);
+          const total = Math.max(1300, baseTarget + offset);
           state.dailyLogs[ds] = [
             { id: `s_${i}_1`, timing: 'breakfast', name: '納豆ご飯・味噌汁', calories: Math.round(total * 0.25), p: 18, f: 9, c: 62 },
             { id: `s_${i}_2`, timing: 'lunch', name: '鶏むね肉定食', calories: Math.round(total * 0.35), p: 36, f: 16, c: 82 },
@@ -1627,12 +1873,23 @@ ${NUTRITION_SYSTEM_RULE}
       p.useManualTarget = $('#prof-manual-toggle').checked;
       p.manualTarget = parseInt($('#prof-manual-cal').value, 10) || p.manualTarget;
       p.dinnerRatio = parseInt($('#prof-dinner-ratio').value, 10) || 40;
+      if ($('#prof-commute-dist')) {
+        p.commuteDistanceKm = Math.max(0.5, parseFloat($('#prof-commute-dist').value) || 8.5);
+        p.commuteMinutes = Math.max(5, parseInt($('#prof-commute-mins').value, 10) || 30);
+        p.commuteAutoWeekday = $('#prof-commute-auto-weekday').checked;
+      }
       saveState();
       renderAll();
     };
 
-    ['#prof-weight', '#prof-height', '#prof-age', '#prof-gender', '#prof-activity', '#prof-goal', '#prof-manual-toggle', '#prof-manual-cal', '#prof-dinner-ratio']
-      .forEach(sel => $(sel).addEventListener('change', bindProfileUpdate));
+    [
+      '#prof-weight', '#prof-height', '#prof-age', '#prof-gender',
+      '#prof-activity', '#prof-goal', '#prof-manual-toggle', '#prof-manual-cal',
+      '#prof-dinner-ratio', '#prof-commute-dist', '#prof-commute-mins', '#prof-commute-auto-weekday'
+    ].forEach(sel => {
+      const el = $(sel);
+      if (el) el.addEventListener('change', bindProfileUpdate);
+    });
 
     $('#btn-save-weight-log').addEventListener('click', () => recordWeight(state.profile.weight));
 
