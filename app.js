@@ -11,6 +11,14 @@
     'gemini-3-flash-preview'
   ];
 
+  // 文部科学省「日本食品標準成分表（八訂）」精白米（めし）100gあたり
+  const RICE_PER_100G = {
+    cal: 156,
+    p: 2.5,
+    f: 0.3,
+    c: 37.1
+  };
+
   const WEEKDAYS = [
     { key: 'mon', label: '月', full: '月曜日', isWeekday: true },
     { key: 'tue', label: '火', full: '火曜日', isWeekday: true },
@@ -50,16 +58,20 @@
       // クロスバイク通勤設定（片道 8.5km / 30分）
       commuteDistanceKm: 8.5,
       commuteMinutes: 30,
-      commuteAutoWeekday: true
+      commuteAutoWeekday: true,
+      // 献立表（平日昼食）のご飯量調整設定
+      lunchSheetRiceGrams: 260,
+      lunchEatRiceGrams: 100
     },
     pantry: [],
     weeklyMenu: WEEKDAYS.reduce((acc, d) => {
       acc[d.key] = { name: '', ingredients: '', calories: 0, p: 0, f: 0, c: 0, breakdown: [], excluded: false };
       return acc;
     }, {}),
-    dailyLogs: {},   // { 'YYYY-MM-DD': [ { id, timing, name, calories, p, f, c, breakdown, photo, fromMenuDay } ] }
-    commuteLogs: {}, // { 'YYYY-MM-DD': 'round' | 'oneway' | 'none' }
-    weightHistory: [] // [ { date: 'YYYY-MM-DD', weight: 65.0 } ]
+    weekdayLunches: {}, // { 'YYYY-MM-DD': { name, baseCal, baseP, baseF, baseC, riceType: 'normal'|'half'|'none'|'as_is'|'no_rice', note } }
+    dailyLogs: {},      // { 'YYYY-MM-DD': [ { id, timing, name, calories, p, f, c, breakdown, photo, fromMenuDay, fromLunchDate } ] }
+    commuteLogs: {},    // { 'YYYY-MM-DD': 'round' | 'oneway' | 'none' }
+    weightHistory: []   // [ { date: 'YYYY-MM-DD', weight: 65.0 } ]
   });
 
   let state = loadState();
@@ -71,6 +83,7 @@
   let editingDinnerDayKey = 'mon';
   let aiMenuDaySelection = {};
   let pendingReceiptItems = [];
+  let pendingLunchSchedule = { year: new Date().getFullYear(), month: new Date().getMonth() + 1, items: [] };
 
   // ================= 日付ユーティリティ =================
   function formatDate(d) {
@@ -80,15 +93,32 @@
     return `${y}-${m}-${day}`;
   }
 
+  function buildDateStr(year, month, day) {
+    const y = Number(year);
+    const m = String(Number(month)).padStart(2, '0');
+    const d = String(Number(day)).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+  }
+
   function parseDateStr(dateStr) {
     const [y, m, d] = dateStr.split('-').map(Number);
     return new Date(y, (m || 1) - 1, d || 1);
+  }
+
+  function isValidDateParts(year, month, day) {
+    const dt = new Date(year, month - 1, day);
+    return dt.getFullYear() === year && dt.getMonth() === month - 1 && dt.getDate() === day;
   }
 
   function isWeekdayDate(dateStr) {
     const dt = parseDateStr(dateStr);
     const day = dt.getDay(); // 0=Sun, 6=Sat
     return day >= 1 && day <= 5;
+  }
+
+  function getWeekdayLabelJP(dateStr) {
+    const labels = ['日', '月', '火', '水', '木', '金', '土'];
+    return labels[parseDateStr(dateStr).getDay()] || '';
   }
 
   function getCurrentWeekMap() {
@@ -124,6 +154,7 @@
         ...parsed,
         profile: { ...base.profile, ...(parsed.profile || {}) },
         weeklyMenu: { ...base.weeklyMenu, ...(parsed.weeklyMenu || {}) },
+        weekdayLunches: parsed.weekdayLunches && typeof parsed.weekdayLunches === 'object' ? parsed.weekdayLunches : {},
         dailyLogs: parsed.dailyLogs || {},
         commuteLogs: parsed.commuteLogs || {},
         pantry: Array.isArray(parsed.pantry) ? parsed.pantry : [],
@@ -153,8 +184,108 @@
     }
   }
 
+  // ================= 献立表（平日昼食）のご飯量調整＆PFC計算 =================
+  function getRiceConfig() {
+    const p = state.profile;
+    const sheetGrams = Math.max(50, Math.min(600, Number(p.lunchSheetRiceGrams) || 260));
+    const eatGrams = Math.max(0, Math.min(600, Number(p.lunchEatRiceGrams ?? 100)));
+    const halfSheetGrams = Math.round(sheetGrams / 2);
+    return { sheetGrams, halfSheetGrams, eatGrams };
+  }
+
+  function calcAdjustedLunch(entry) {
+    const { sheetGrams, halfSheetGrams, eatGrams } = getRiceConfig();
+    const baseCal = Math.max(0, Math.round(Number(entry.baseCal) || 0));
+    const baseP = Math.max(0, Number(entry.baseP) || 0);
+    const baseF = Math.max(0, Number(entry.baseF) || 0);
+    const baseC = Math.max(0, Number(entry.baseC) || 0);
+    const riceType = entry.riceType || 'normal';
+
+    let assumedSheetRice = 0;
+    let actualEatRice = 0;
+    let riceLabel = '調整なし（パン・麺等）';
+
+    if (riceType === 'normal') {
+      assumedSheetRice = sheetGrams;
+      actualEatRice = eatGrams;
+      riceLabel = `ご飯 ${sheetGrams}g→${eatGrams}g`;
+    } else if (riceType === 'half') {
+      assumedSheetRice = halfSheetGrams;
+      actualEatRice = Math.min(eatGrams, halfSheetGrams);
+      riceLabel = `半ライス ${halfSheetGrams}g→${actualEatRice}g`;
+    } else if (riceType === 'no_rice') {
+      assumedSheetRice = sheetGrams;
+      actualEatRice = 0;
+      riceLabel = `ご飯なし（${sheetGrams}g→0g）`;
+    } else if (riceType === 'as_is') {
+      assumedSheetRice = sheetGrams;
+      actualEatRice = sheetGrams;
+      riceLabel = `表通り（ご飯${sheetGrams}g）`;
+    } else {
+      assumedSheetRice = 0;
+      actualEatRice = 0;
+      riceLabel = '調整なし（パン・弁当等）';
+    }
+
+    const diffGrams = actualEatRice - assumedSheetRice;
+    const diffCal = Math.round((diffGrams * RICE_PER_100G.cal) / 100);
+    const diffP = (diffGrams * RICE_PER_100G.p) / 100;
+    const diffF = (diffGrams * RICE_PER_100G.f) / 100;
+    const diffC = (diffGrams * RICE_PER_100G.c) / 100;
+
+    const calories = Math.max(50, Math.round(baseCal + diffCal));
+    const p = Math.max(0, +(baseP + diffP).toFixed(1));
+    const f = Math.max(0, +(baseF + diffF).toFixed(1));
+    const c = Math.max(0, +(baseC + diffC).toFixed(1));
+
+    const totalMacroCal = p * 4 + f * 9 + c * 4;
+    const pRatio = totalMacroCal > 0 ? Math.round(((p * 4) / totalMacroCal) * 100) : 0;
+    const fRatio = totalMacroCal > 0 ? Math.round(((f * 9) / totalMacroCal) * 100) : 0;
+    const cRatio = totalMacroCal > 0 ? Math.max(0, 100 - pRatio - fRatio) : 0;
+
+    return {
+      baseCal,
+      calories,
+      p,
+      f,
+      c,
+      diffGrams,
+      diffCal,
+      riceType,
+      riceLabel,
+      pRatio,
+      fRatio,
+      cRatio
+    };
+  }
+
+  // すでにその日の記録に入っている献立表昼食があれば、最新のご飯量計算で同期更新する
+  function syncLoggedLunchForDate(dateStr) {
+    const entry = state.weekdayLunches[dateStr];
+    const logs = state.dailyLogs[dateStr];
+    if (!entry || !Array.isArray(logs)) return;
+    const adj = calcAdjustedLunch(entry);
+    logs.forEach(item => {
+      if (item.fromLunchDate === dateStr) {
+        item.name = buildLunchLogName(entry, adj);
+        item.calories = adj.calories;
+        item.p = adj.p;
+        item.f = adj.f;
+        item.c = adj.c;
+      }
+    });
+  }
+
+  function syncAllLoggedLunches() {
+    Object.keys(state.weekdayLunches).forEach(ds => syncLoggedLunchForDate(ds));
+  }
+
+  function buildLunchLogName(entry, adj) {
+    const suffix = adj.diffGrams !== 0 ? `（${adj.riceLabel}）` : '';
+    return `${entry.name}${suffix}`;
+  }
+
   // ================= 自転車通勤＆カロリー＆PFC計算 =================
-  // 国立健康・栄養研究所「身体活動のメッツ（METs）表」に基づく速度別METs推定
   function estimateCyclingMets(speedKmh) {
     if (speedKmh < 13) return 4.0;
     if (speedKmh < 16) return 5.8;
@@ -170,21 +301,12 @@
     const hoursOneWay = mins / 60;
     const speedKmh = +(distKm / hoursOneWay).toFixed(1);
     const grossMets = estimateCyclingMets(speedKmh);
-    // 1日のTDEE（基礎代謝×活動係数）に上乗せするため、安静時代謝(1.0 METs)を除いた純増分(Net METs)で算出
     const netMets = Math.max(1.0, +(grossMets - 1.0).toFixed(1));
     const weight = Math.max(20, Number(p.weight) || 65);
     const onewayCal = Math.round(netMets * weight * hoursOneWay * 1.05);
     const roundCal = Math.round(netMets * weight * (hoursOneWay * 2) * 1.05);
 
-    return {
-      distKm,
-      mins,
-      speedKmh,
-      grossMets,
-      netMets,
-      onewayCal,
-      roundCal
-    };
+    return { distKm, mins, speedKmh, grossMets, netMets, onewayCal, roundCal };
   }
 
   function getCommuteModeForDate(dateStr) {
@@ -215,7 +337,6 @@
     const commuteCal = getCommuteCaloriesForDate(dateStr);
     const target = baseTarget + commuteCal;
 
-    // 参考PFCバランス (P:20%, F:25%, C:55%)
     const targetP = Math.round((target * 0.2) / 4);
     const targetF = Math.round((target * 0.25) / 9);
     const targetC = Math.round((target * 0.55) / 4);
@@ -260,9 +381,9 @@
     window.open(url, '_blank', 'noopener,noreferrer');
   }
 
-  // ================= 自転車通勤UIの動的注入（index.html編集不要） =================
-  function ensureCommuteUI() {
-    // 1. 「食事管理」タブ内にその日の自転車通勤チェックボックスカードを挿入
+  // ================= 動的UI注入（自転車通勤＆平日昼食献立表：index.html編集不要） =================
+  function ensureDynamicUI() {
+    // 1. 「食事管理」タブ：自転車通勤カード
     if (!$('#commute-toggle-card')) {
       const card = document.createElement('div');
       card.id = 'commute-toggle-card';
@@ -271,7 +392,7 @@
         'border:1px solid #bbf7d0',
         'border-radius:14px',
         'padding:11px 13px',
-        'margin:10px 0 12px',
+        'margin:10px 0 10px',
         'display:flex',
         'align-items:center',
         'justify-content:space-between',
@@ -306,7 +427,30 @@
       }
     }
 
-    // 2. 「食材・設定」タブ内にクロスバイク通勤の詳細設定ブロックを挿入
+    // 2. 「食事管理」タブ：平日昼食（献立表）連動カード
+    if (!$('#linked-lunch-box')) {
+      const lunchBox = document.createElement('div');
+      lunchBox.id = 'linked-lunch-box';
+      lunchBox.style.cssText = [
+        'background:#fffbeb',
+        'border:1px solid #fde68a',
+        'border-radius:14px',
+        'padding:12px 13px',
+        'margin:0 0 12px'
+      ].join(';');
+
+      const linkedDinner = $('#linked-dinner-box');
+      if (linkedDinner && linkedDinner.parentNode) {
+        linkedDinner.parentNode.insertBefore(lunchBox, linkedDinner);
+      } else {
+        const commuteCard = $('#commute-toggle-card');
+        if (commuteCard && commuteCard.parentNode) {
+          commuteCard.parentNode.insertBefore(lunchBox, commuteCard.nextSibling);
+        }
+      }
+    }
+
+    // 3. 「食材・設定」タブ：自転車通勤設定
     if (!$('#commute-settings-box')) {
       const dinnerRatioEl = $('#prof-dinner-ratio');
       const targetAnchor = dinnerRatioEl ? dinnerRatioEl.closest('.card, .settings-card, section, div') : null;
@@ -351,6 +495,141 @@
           apiCard.parentNode.insertBefore(box, apiCard);
         }
       }
+    }
+
+    // 4. 「食材・設定」タブ：平日昼食（献立表）写真アップロード＆ご飯量設定ボックス
+    if (!$('#lunch-schedule-settings-box')) {
+      const commuteBox = $('#commute-settings-box');
+      const lunchSettings = document.createElement('div');
+      lunchSettings.id = 'lunch-schedule-settings-box';
+      lunchSettings.style.cssText = [
+        'background:#fffbeb',
+        'border:1px solid #fde68a',
+        'border-radius:12px',
+        'padding:12px',
+        'margin-top:12px'
+      ].join(';');
+
+      lunchSettings.innerHTML = `
+        <div style="font-size:14px;font-weight:700;color:#92400e;margin-bottom:4px;">🍱 平日昼食の献立表（写真から自動読込）</div>
+        <div style="font-size:11px;color:#78350f;line-height:1.5;margin-bottom:10px;">
+          月間の献立表写真をアップロードすると、<strong>平日の昼食（月〜金）だけ</strong>を自動抽出し、おおむねのPFC算出とご飯量（260g→100g）のカロリー調整を行います。
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:10px;">
+          <button type="button" id="btn-lunch-sheet-camera" style="padding:9px 8px;border:none;border-radius:9px;background:#d97706;color:#fff;font-size:12px;font-weight:700;cursor:pointer;">📷 献立表を撮影</button>
+          <button type="button" id="btn-lunch-sheet-album" style="padding:9px 8px;border:1px solid #d97706;border-radius:9px;background:#fff;color:#b45309;font-size:12px;font-weight:700;cursor:pointer;">🖼️ 写真を選ぶ</button>
+          <input type="file" id="input-lunch-sheet-camera" accept="image/*" capture="environment" style="display:none;" />
+          <input type="file" id="input-lunch-sheet-album" accept="image/*" style="display:none;" />
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px;">
+          <div>
+            <label style="display:block;font-size:11px;font-weight:600;color:#78350f;margin-bottom:3px;">献立表のご飯想定 (g)</label>
+            <input type="number" id="prof-lunch-sheet-rice" step="10" min="50" max="500" style="width:100%;padding:8px;border:1px solid #fcd34d;border-radius:8px;font-size:14px;background:#fff;box-sizing:border-box;" />
+          </div>
+          <div>
+            <label style="display:block;font-size:11px;font-weight:600;color:#78350f;margin-bottom:3px;">実際に食べるご飯 (g)</label>
+            <input type="number" id="prof-lunch-eat-rice" step="10" min="0" max="500" style="width:100%;padding:8px;border:1px solid #fcd34d;border-radius:8px;font-size:14px;background:#fff;box-sizing:border-box;" />
+          </div>
+        </div>
+        <div id="lunch-rice-preview" style="font-size:11px;color:#78350f;background:#fef3c7;padding:8px 10px;border-radius:8px;line-height:1.5;margin-bottom:8px;"></div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+          <button type="button" id="btn-toggle-lunch-list" style="background:none;border:none;padding:4px 0;font-size:12px;font-weight:700;color:#b45309;cursor:pointer;">📋 登録済みの平日昼食（0件）▾</button>
+          <button type="button" id="btn-clear-lunch-schedule" style="background:none;border:1px solid #f59e0b;border-radius:6px;padding:3px 8px;font-size:11px;color:#b45309;cursor:pointer;">全削除</button>
+        </div>
+        <div id="registered-lunch-list" class="hidden" style="margin-top:8px;max-height:240px;overflow-y:auto;"></div>
+      `;
+
+      if (commuteBox && commuteBox.parentNode) {
+        commuteBox.parentNode.insertBefore(lunchSettings, commuteBox.nextSibling);
+      }
+    }
+
+    // 5. 献立表の抽出確認モーダル
+    if (!$('#modal-lunch-schedule')) {
+      const modal = document.createElement('div');
+      modal.id = 'modal-lunch-schedule';
+      modal.className = 'modal-backdrop hidden';
+      modal.style.cssText = 'position:fixed;inset:0;background:rgba(15,23,42,0.55);z-index:1200;display:flex;align-items:flex-end;justify-content:center;padding:10px;';
+      modal.innerHTML = `
+        <div style="background:#fff;width:100%;max-width:520px;max-height:88vh;border-radius:18px;display:flex;flex-direction:column;overflow:hidden;box-shadow:0 20px 45px rgba(0,0,0,0.22);">
+          <div style="padding:14px 16px;border-bottom:1px solid #e2e8f0;display:flex;align-items:center;justify-content:space-between;">
+            <div>
+              <div style="font-size:15px;font-weight:800;color:#0f172a;">🍱 平日昼食の読込結果を確認</div>
+              <div style="font-size:11px;color:#64748b;margin-top:2px;">土日を除外し、ご飯量調整後のカロリー＆PFCを算出しています</div>
+            </div>
+            <button type="button" data-close="modal-lunch-schedule" style="border:none;background:#f1f5f9;width:30px;height:30px;border-radius:999px;font-size:15px;cursor:pointer;">✕</button>
+          </div>
+          <div style="padding:10px 16px;background:#fffbeb;border-bottom:1px solid #fde68a;display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <label style="font-size:12px;font-weight:700;color:#92400e;">対象年月:</label>
+            <input type="number" id="lunch-import-year" min="2024" max="2035" style="width:74px;padding:5px 7px;border:1px solid #fcd34d;border-radius:7px;font-size:13px;" />
+            <span style="font-size:12px;color:#78350f;">年</span>
+            <input type="number" id="lunch-import-month" min="1" max="12" style="width:56px;padding:5px 7px;border:1px solid #fcd34d;border-radius:7px;font-size:13px;" />
+            <span style="font-size:12px;color:#78350f;">月</span>
+            <span id="lunch-import-rice-badge" style="margin-left:auto;font-size:11px;font-weight:700;color:#065f46;background:#d1fae5;padding:3px 8px;border-radius:999px;">ご飯 260g→100g</span>
+          </div>
+          <div id="lunch-extracted-list" style="padding:12px 14px;overflow-y:auto;flex:1;display:flex;flex-direction:column;gap:8px;"></div>
+          <div style="padding:12px 16px;border-top:1px solid #e2e8f0;display:flex;gap:8px;background:#fff;">
+            <button type="button" data-close="modal-lunch-schedule" style="flex:1;padding:11px;border:1px solid #cbd5e1;border-radius:10px;background:#fff;color:#475569;font-size:13px;font-weight:700;cursor:pointer;">キャンセル</button>
+            <button type="button" id="btn-confirm-lunch-schedule" style="flex:2;padding:11px;border:none;border-radius:10px;background:#059669;color:#fff;font-size:13px;font-weight:700;cursor:pointer;">平日の昼食に反映する</button>
+          </div>
+        </div>
+      `;
+      document.body.appendChild(modal);
+    }
+
+    // 6. 単日の平日昼食を手動微調整するモーダル
+    if (!$('#modal-edit-lunch')) {
+      const editModal = document.createElement('div');
+      editModal.id = 'modal-edit-lunch';
+      editModal.className = 'modal-backdrop hidden';
+      editModal.style.cssText = 'position:fixed;inset:0;background:rgba(15,23,42,0.55);z-index:1200;display:flex;align-items:center;justify-content:center;padding:14px;';
+      editModal.innerHTML = `
+        <div style="background:#fff;width:100%;max-width:420px;border-radius:16px;padding:16px;box-shadow:0 20px 45px rgba(0,0,0,0.22);">
+          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;">
+            <div id="edit-lunch-title" style="font-size:15px;font-weight:800;color:#0f172a;">🍱 昼食メニューを編集</div>
+            <button type="button" data-close="modal-edit-lunch" style="border:none;background:#f1f5f9;width:28px;height:28px;border-radius:999px;font-size:14px;cursor:pointer;">✕</button>
+          </div>
+          <input type="hidden" id="edit-lunch-date" />
+          <div style="margin-bottom:8px;">
+            <label style="display:block;font-size:11px;font-weight:700;color:#475569;margin-bottom:3px;">メニュー名</label>
+            <input type="text" id="edit-lunch-name" style="width:100%;padding:8px;border:1px solid #cbd5e1;border-radius:8px;font-size:13px;box-sizing:border-box;" />
+          </div>
+          <div style="margin-bottom:8px;">
+            <label style="display:block;font-size:11px;font-weight:700;color:#475569;margin-bottom:3px;">ご飯の調整区分</label>
+            <select id="edit-lunch-ricetype" style="width:100%;padding:8px;border:1px solid #cbd5e1;border-radius:8px;font-size:13px;background:#fff;">
+              <option value="normal">通常ご飯（表260g→実食100gで減算）</option>
+              <option value="half">半ライス（表130g→実食100gで減算）</option>
+              <option value="no_rice">ご飯なし（表260g→0gで減算）</option>
+              <option value="as_is">表通り食べる（減算なし）</option>
+              <option value="none">パン・弁当など（減算なし）</option>
+            </select>
+          </div>
+          <div style="font-size:11px;color:#64748b;margin-bottom:6px;">※下は<strong>献立表ベース（ご飯調整前）</strong>の数値です。保存時にご飯量で自動再計算されます。</div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:12px;">
+            <div>
+              <label style="display:block;font-size:11px;font-weight:700;color:#475569;margin-bottom:2px;">表カロリー (kcal)</label>
+              <input type="number" id="edit-lunch-basecal" style="width:100%;padding:7px;border:1px solid #cbd5e1;border-radius:8px;font-size:13px;box-sizing:border-box;" />
+            </div>
+            <div>
+              <label style="display:block;font-size:11px;font-weight:700;color:#475569;margin-bottom:2px;">表 P タンパク質 (g)</label>
+              <input type="number" step="0.1" id="edit-lunch-basep" style="width:100%;padding:7px;border:1px solid #cbd5e1;border-radius:8px;font-size:13px;box-sizing:border-box;" />
+            </div>
+            <div>
+              <label style="display:block;font-size:11px;font-weight:700;color:#475569;margin-bottom:2px;">表 F 脂質 (g)</label>
+              <input type="number" step="0.1" id="edit-lunch-basef" style="width:100%;padding:7px;border:1px solid #cbd5e1;border-radius:8px;font-size:13px;box-sizing:border-box;" />
+            </div>
+            <div>
+              <label style="display:block;font-size:11px;font-weight:700;color:#475569;margin-bottom:2px;">表 C 炭水化物 (g)</label>
+              <input type="number" step="0.1" id="edit-lunch-basec" style="width:100%;padding:7px;border:1px solid #cbd5e1;border-radius:8px;font-size:13px;box-sizing:border-box;" />
+            </div>
+          </div>
+          <div style="display:flex;gap:8px;">
+            <button type="button" id="btn-delete-edit-lunch" style="padding:10px 12px;border:1px solid #fca5a5;border-radius:9px;background:#fef2f2;color:#b91c1c;font-size:12px;font-weight:700;cursor:pointer;">削除</button>
+            <button type="button" id="btn-save-edit-lunch" style="flex:1;padding:10px;border:none;border-radius:9px;background:#059669;color:#fff;font-size:13px;font-weight:700;cursor:pointer;">保存する</button>
+          </div>
+        </div>
+      `;
+      document.body.appendChild(editModal);
     }
   }
 
@@ -445,7 +724,8 @@
     }
     const jsonSlice = stripped
       .slice(firstBrace, lastBrace + 1)
-      .replace(/:\s*(\d{1,3}),(\d{3})(?=\s*[,}\]])/g, ': $1$2');
+      .replace(/:\s*(\d{1,3}),(\d{3})(?=\s*[,}\]])/g, ': $1$2')
+      .replace(/,\s*([}\]])/g, '$1');
     return JSON.parse(jsonSlice);
   }
 
@@ -533,12 +813,13 @@
     };
   }
 
-  async function requestGenerateContent(apiKey, modelId, parts, useSearch = false, wantJson = false) {
+  async function requestGenerateContent(apiKey, modelId, parts, useSearch = false, wantJson = false, maxTokens = 4096) {
     const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelId)}:generateContent?key=${encodeURIComponent(apiKey)}`;
     const body = {
       contents: [{ role: 'user', parts }],
       generationConfig: {
-        temperature: 0.25
+        temperature: 0.2,
+        maxOutputTokens: maxTokens
       }
     };
     if (useSearch) {
@@ -555,7 +836,7 @@
 
   function formatApiErrorMessage(status, errText) {
     if (status === 429) {
-      return '無料枠の利用上限（429）に達しました。1分ほど待ってからもう一度「AI計算」を押してください。';
+      return '無料枠の利用上限（429）に達しました。1分ほど待ってからもう一度お試しください。';
     }
     if (status === 401 || status === 403) {
       return 'APIキーの認証エラーです。「食材・設定」タブで正しいGemini APIキーを確認してください。';
@@ -569,6 +850,7 @@
 
     const useSearch = !!options.useSearch;
     const parserMode = options.parser || 'json';
+    const maxTokens = options.maxOutputTokens || 4096;
     const parts = [{ text: promptText }];
     if (base64DataUrl) {
       const base64 = base64DataUrl.split(',')[1];
@@ -589,11 +871,11 @@
 
     while (candidates.length > 0) {
       const modelId = candidates.shift();
-      let res = await requestGenerateContent(apiKey, modelId, parts, useSearch, parserMode === 'json');
+      let res = await requestGenerateContent(apiKey, modelId, parts, useSearch, parserMode === 'json', maxTokens);
       let usedSearchActually = useSearch;
 
       if (!res.ok && useSearch && (res.status === 429 || res.status === 400)) {
-        res = await requestGenerateContent(apiKey, modelId, parts, false, parserMode === 'json');
+        res = await requestGenerateContent(apiKey, modelId, parts, false, parserMode === 'json', maxTokens);
         usedSearchActually = false;
       }
 
@@ -605,17 +887,22 @@
           .map(p => p.text);
         const rawText = (textParts.length ? textParts.join('\n') : (resParts[0]?.text || '')).trim();
 
-        const parsed = parserMode === 'nutrition'
-          ? parseNutritionResponse(rawText)
-          : extractJsonObject(rawText);
+        try {
+          const parsed = parserMode === 'nutrition'
+            ? parseNutritionResponse(rawText)
+            : extractJsonObject(rawText);
 
-        const groundingChunks = data?.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
-        parsed._grounded = usedSearchActually && groundingChunks.length > 0;
-        parsed._model = modelId;
-        if (cachedModel !== modelId) {
-          localStorage.setItem(MODEL_CACHE_STORAGE, modelId);
+          const groundingChunks = data?.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
+          parsed._grounded = usedSearchActually && groundingChunks.length > 0;
+          parsed._model = modelId;
+          if (cachedModel !== modelId) {
+            localStorage.setItem(MODEL_CACHE_STORAGE, modelId);
+          }
+          return parsed;
+        } catch (parseErr) {
+          if (!firstMeaningfulError) firstMeaningfulError = parseErr;
+          continue;
         }
-        return parsed;
       }
 
       const errText = await res.text();
@@ -648,6 +935,90 @@
   }
 
   // ================= AI 機能 =================
+
+  // 0. 月間献立表の写真から「平日の昼食」のみ一括抽出＆PFC算出
+  async function analyzeLunchSchedulePhoto(file) {
+    setLoading(true, '献立表から平日の昼食とPFCを読み取り中（10〜20秒）...');
+    try {
+      // 小さな漢字とkcal数値を読み取れるよう高解像度(2048px)で送信
+      const aiDataUrl = await resizeImageFile(file, 2048, 0.88);
+      const { sheetGrams } = getRiceConfig();
+      const now = new Date();
+
+      const prompt = `添付された画像は食堂・給食等の月間「献立表」です。
+この表から【平日（月曜〜金曜）の「昼食」欄だけ】をすべて正確に読み取ってください。
+
+【重要ルール】
+1. 対象は「昼食」列のみ。「朝食」「夕食」は無視すること。
+2. 平日（月・火・水・木・金）のみ抽出すること。土・日（ピンク色等の休日の行）は除外すること。表が左右2列（例：左が1〜15日、右が16〜31日）に分かれている場合は、両側の平日を漏れなく読み取ること。
+3. 各日の「昼食」の横（または右端・左端）に印字されている kcal 数値を読み取って sheetCal に入れること。文字が小さくて読めない場合のみ、メニュー内容（ご飯は約${sheetGrams}g想定）から妥当な総カロリーを推定すること。
+4. riceType の判定基準：
+   - "normal"：メニューに「ご飯」と記載があるもの、または「カレー」「丼（牛すき丼・ねぎとろ丼・うな丼等）」「チキンライス」「チャーハン」など白米約${sheetGrams}g分が含まれるもの
+   - "half"：メニューに「ご飯（半）」と記載があるもの（例：ちゃんぽん＋ご飯（半）、台湾まぜそば＋ご飯（半）など）
+   - "none"：メニューが「パン」「弁当」など、自分でご飯をよそう形式ではないもの
+5. 各メニューの【献立表通り（ご飯調整前・sheetCal全体）】のおおむねのPFCバランス（p: タンパク質g、f: 脂質g、c: 炭水化物g）を管理栄養士として算出すること。4*p + 9*f + 4*c が sheetCal と概ね一致するように整合させること（例：通常ご飯${sheetGrams}g分だけで約${Math.round(sheetGrams * 1.56)}kcal、C約${(sheetGrams * 0.371).toFixed(0)}gが含まれる）。
+6. 表の上部タイトルから対象月（month: 1〜12の整数）を読み取ること。
+
+以下のJSON形式のみで返答してください（説明文は不要）:
+{
+  "month": 12,
+  "lunches": [
+    {
+      "day": 1,
+      "name": "主菜・副菜・汁物などのメニュー名（ご飯は省略可・簡潔に「・」区切り）",
+      "riceType": "normal",
+      "sheetCal": 910,
+      "p": 32.0,
+      "f": 28.0,
+      "c": 130.0
+    }
+  ]
+}`;
+
+      let res = await callGemini(prompt, aiDataUrl, { useSearch: false, parser: 'json', maxOutputTokens: 8192 });
+      if (!res || !Array.isArray(res.lunches)) {
+        // APIキー未設定時のデモデータ
+        res = {
+          month: now.getMonth() + 1,
+          lunches: [
+            { day: 1, name: '鶏唐揚げの甘酢たれ焼・豚ときくらげの炒め物・味噌汁（麩）', riceType: 'normal', sheetCal: 920, p: 34.0, f: 30.0, c: 126.0 },
+            { day: 2, name: '鮭粕漬焼・厚揚と青菜のお浸し・かき卵汁・漬物', riceType: 'normal', sheetCal: 840, p: 36.0, f: 22.0, c: 122.0 },
+            { day: 3, name: 'ちゃんぽん・春巻・ご飯（半）', riceType: 'half', sheetCal: 960, p: 30.0, f: 32.0, c: 135.0 },
+            { day: 4, name: 'チキンカレー・たこときのこのマリネ・福神漬・ドリンク', riceType: 'normal', sheetCal: 940, p: 28.0, f: 27.0, c: 142.0 }
+          ]
+        };
+        showToast('APIキー未設定のためデモ献立を表示しました');
+      }
+
+      const detectedMonth = Math.max(1, Math.min(12, parseInt(res.month, 10) || (now.getMonth() + 1)));
+      const year = now.getFullYear();
+
+      pendingLunchSchedule = {
+        year,
+        month: detectedMonth,
+        items: res.lunches
+          .map(item => ({
+            day: parseInt(item.day, 10) || 1,
+            name: String(item.name || '').trim(),
+            riceType: ['normal', 'half', 'none', 'no_rice', 'as_is'].includes(item.riceType) ? item.riceType : 'normal',
+            baseCal: Math.max(100, Math.round(Number(item.sheetCal) || 850)),
+            baseP: Math.max(0, +(Number(item.p) || 28).toFixed(1)),
+            baseF: Math.max(0, +(Number(item.f) || 24).toFixed(1)),
+            baseC: Math.max(0, +(Number(item.c) || 120).toFixed(1)),
+            checked: true
+          }))
+          .filter(it => it.name && it.day >= 1 && it.day <= 31)
+          .sort((a, b) => a.day - b.day)
+      };
+
+      renderLunchScheduleConfirmModal();
+      openModal('modal-lunch-schedule');
+    } catch (err) {
+      showToast('献立表の読込に失敗しました: ' + err.message);
+    } finally {
+      setLoading(false);
+    }
+  }
 
   // 1. 料理写真からカロリー・PFCを算出
   async function analyzeMealPhoto(file) {
@@ -937,7 +1308,7 @@ ${NUTRITION_SYSTEM_RULE}
 
   // ================= レンダリング =================
   function renderAll() {
-    ensureCommuteUI();
+    ensureDynamicUI();
     renderMealsTab();
     renderMenuTab();
     renderHistoryTab();
@@ -997,7 +1368,7 @@ ${NUTRITION_SYSTEM_RULE}
     $('#f-bar').style.width = `${Math.min(100, (totals.f / Math.max(1, targetF)) * 100)}%`;
     $('#c-bar').style.width = `${Math.min(100, (totals.c / Math.max(1, targetC)) * 100)}%`;
 
-    // 自転車通勤チェックボックスUIの更新
+    // 自転車通勤チェックボックスUI
     const commuteMode = getCommuteModeForDate(selectedDateStr);
     const isCommuteOn = commuteMode !== 'none';
     const spec = getCommuteSpec();
@@ -1035,6 +1406,10 @@ ${NUTRITION_SYSTEM_RULE}
       });
     }
 
+    // 平日昼食（献立表）連動カード
+    renderLinkedLunchBox(selectedDateStr, logs);
+
+    // 夕食献立との連動カード
     const linkedBox = $('#linked-dinner-box');
     const menuItem = dayInfo ? state.weeklyMenu[dayInfo.key] : null;
     if (dayInfo && menuItem && menuItem.name && !menuItem.excluded) {
@@ -1087,6 +1462,77 @@ ${NUTRITION_SYSTEM_RULE}
         </div>
       `;
     }).join('');
+  }
+
+  function renderLinkedLunchBox(dateStr, logs) {
+    const lunchBox = $('#linked-lunch-box');
+    if (!lunchBox) return;
+
+    const isWeekday = isWeekdayDate(dateStr);
+    const entry = state.weekdayLunches[dateStr];
+    const { sheetGrams, eatGrams } = getRiceConfig();
+
+    if (!isWeekday) {
+      lunchBox.classList.add('hidden');
+      lunchBox.innerHTML = '';
+      return;
+    }
+
+    lunchBox.classList.remove('hidden');
+
+    if (!entry) {
+      lunchBox.innerHTML = `
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+          <div>
+            <div style="font-size:12px;font-weight:800;color:#92400e;">🍱 平日の昼食（献立表）が未登録</div>
+            <div style="font-size:11px;color:#78350f;margin-top:2px;">献立表の写真を読み込むと平日昼食＆ご飯${eatGrams}g換算が自動反映されます</div>
+          </div>
+          <div style="display:flex;gap:6px;">
+            <button type="button" id="btn-quick-lunch-album" style="padding:6px 10px;border:none;border-radius:8px;background:#d97706;color:#fff;font-size:11px;font-weight:700;cursor:pointer;">🖼️ 献立表を読込</button>
+          </div>
+        </div>
+      `;
+      return;
+    }
+
+    const adj = calcAdjustedLunch(entry);
+    const isChecked = logs.some(m => m.fromLunchDate === dateStr);
+    const diffText = adj.diffCal !== 0
+      ? `表 ${adj.baseCal}kcal → ${adj.riceLabel}（${adj.diffCal > 0 ? '+' : ''}${adj.diffCal}kcal）`
+      : `献立表 ${adj.baseCal}kcal（${adj.riceLabel}）`;
+
+    const modeButtons = [
+      { key: 'normal', label: `🍚${eatGrams}g` },
+      { key: 'no_rice', label: '🍚なし' },
+      { key: 'as_is', label: `表通り(${sheetGrams}g)` },
+      { key: 'none', label: 'パン/麺' }
+    ];
+
+    lunchBox.innerHTML = `
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px;flex-wrap:wrap;">
+        <span style="display:inline-block;font-size:11px;font-weight:800;color:#92400e;background:#fef3c7;padding:2px 8px;border-radius:999px;">🍱 献立表の昼食（${escapeHtml(adj.riceLabel)}）</span>
+        <div style="display:flex;gap:6px;">
+          <button type="button" id="btn-edit-today-lunch" style="border:1px solid #f59e0b;background:#fff;color:#b45309;border-radius:6px;padding:2px 7px;font-size:11px;font-weight:700;cursor:pointer;">✏️ 編集</button>
+          <button type="button" id="btn-quick-lunch-album" style="border:1px solid #fde68a;background:#fff;color:#92400e;border-radius:6px;padding:2px 7px;font-size:11px;font-weight:600;cursor:pointer;">📋 読込</button>
+        </div>
+      </div>
+      <div class="linked-row">
+        <button type="button" class="check-btn ${isChecked ? 'checked' : ''}" id="btn-toggle-linked-lunch" title="昼食を食べた記録に追加">✓</button>
+        <div class="meal-info">
+          <div class="meal-name">${escapeHtml(entry.name)}</div>
+          <div class="meal-meta" style="font-weight:700;color:#92400e;">${adj.calories} kcal（P:${adj.p}g / F:${adj.f}g / C:${adj.c}g）</div>
+          <div style="font-size:11px;color:#78350f;margin-top:2px;">
+            ${escapeHtml(diffText)} ／ PFC比率 P${adj.pRatio}%・F${adj.fRatio}%・C${adj.cRatio}%
+          </div>
+        </div>
+      </div>
+      <div id="lunch-rice-quick-pills" style="display:flex;gap:5px;margin-top:8px;flex-wrap:wrap;">
+        ${modeButtons.map(b => {
+          const active = adj.riceType === b.key || (adj.riceType === 'half' && b.key === 'normal');
+          return `<button type="button" data-lunch-ricetype="${b.key}" style="border:1px solid ${active ? '#d97706' : '#fcd34d'};background:${active ? '#d97706' : '#fff'};color:${active ? '#fff' : '#92400e'};border-radius:999px;padding:3px 9px;font-size:11px;font-weight:700;cursor:pointer;">${b.label}</button>`;
+        }).join('')}
+      </div>
+    `;
   }
 
   // --- タブ2: 夕食献立 ---
@@ -1308,7 +1754,7 @@ ${NUTRITION_SYSTEM_RULE}
     $('#dinner-ratio-label').textContent = `${p.dinnerRatio || 40}%`;
     $('#dinner-cal-guide').textContent = dinnerGuide;
 
-    // 自転車通勤設定欄の反映
+    // 自転車通勤設定
     if ($('#prof-commute-dist')) {
       $('#prof-commute-dist').value = spec.distKm;
       $('#prof-commute-mins').value = spec.mins;
@@ -1320,6 +1766,51 @@ ${NUTRITION_SYSTEM_RULE}
       `;
     }
 
+    // 平日昼食（献立表）設定
+    if ($('#prof-lunch-sheet-rice')) {
+      const { sheetGrams, halfSheetGrams, eatGrams } = getRiceConfig();
+      $('#prof-lunch-sheet-rice').value = sheetGrams;
+      $('#prof-lunch-eat-rice').value = eatGrams;
+      const diffNormalG = eatGrams - sheetGrams;
+      const diffNormalCal = Math.round((diffNormalG * RICE_PER_100G.cal) / 100);
+      const diffNormalC = ((diffNormalG * RICE_PER_100G.c) / 100).toFixed(1);
+      const diffHalfG = Math.min(eatGrams, halfSheetGrams) - halfSheetGrams;
+      const diffHalfCal = Math.round((diffHalfG * RICE_PER_100G.cal) / 100);
+
+      $('#lunch-rice-preview').innerHTML = `
+        白ご飯100g＝156kcal（P:2.5g / F:0.3g / C:37.1g）基準：<br>
+        ・通常ご飯（${sheetGrams}g→${eatGrams}g）：<strong>${diffNormalCal >= 0 ? '+' : ''}${diffNormalCal} kcal</strong>（炭水化物 ${Number(diffNormalC) >= 0 ? '+' : ''}${diffNormalC}g）<br>
+        ・半ライス（${halfSheetGrams}g→${Math.min(eatGrams, halfSheetGrams)}g）：<strong>${diffHalfCal >= 0 ? '+' : ''}${diffHalfCal} kcal</strong>
+      `;
+
+      const lunchDates = Object.keys(state.weekdayLunches).sort();
+      const toggleBtn = $('#btn-toggle-lunch-list');
+      if (toggleBtn) {
+        toggleBtn.textContent = `📋 登録済みの平日昼食（${lunchDates.length}日分）▾`;
+      }
+      const listEl = $('#registered-lunch-list');
+      if (listEl) {
+        if (lunchDates.length === 0) {
+          listEl.innerHTML = `<p style="font-size:11px;color:#78350f;margin:4px 0;">まだ登録されていません。上のボタンから献立表の写真を読み込んでください。</p>`;
+        } else {
+          listEl.innerHTML = lunchDates.map(ds => {
+            const entry = state.weekdayLunches[ds];
+            const adj = calcAdjustedLunch(entry);
+            const wd = getWeekdayLabelJP(ds);
+            return `
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 8px;background:#fff;border:1px solid #fde68a;border-radius:8px;margin-bottom:5px;">
+                <div style="min-width:0;flex:1;">
+                  <div style="font-size:12px;font-weight:700;color:#0f172a;">${ds.slice(5)}（${wd}） ${escapeHtml(entry.name)}</div>
+                  <div style="font-size:11px;color:#92400e;">${adj.calories} kcal（P:${adj.p} / F:${adj.f} / C:${adj.c}）<span style="color:#64748b;">[${escapeHtml(adj.riceLabel)}]</span></div>
+                </div>
+                <button type="button" data-edit-lunch-date="${ds}" style="border:1px solid #cbd5e1;background:#f8fafc;border-radius:6px;padding:4px 7px;font-size:11px;cursor:pointer;">編集</button>
+              </div>
+            `;
+          }).join('');
+        }
+      }
+    }
+
     const savedKey = getApiKey();
     const activeModel = (localStorage.getItem(MODEL_CACHE_STORAGE) || '').trim();
     $('#input-api-key').value = savedKey;
@@ -1329,6 +1820,73 @@ ${NUTRITION_SYSTEM_RULE}
   }
 
   // ================= モーダル表示ヘルパー =================
+  function renderLunchScheduleConfirmModal() {
+    const yearInput = $('#lunch-import-year');
+    const monthInput = $('#lunch-import-month');
+    const badge = $('#lunch-import-rice-badge');
+    const list = $('#lunch-extracted-list');
+    if (!yearInput || !monthInput || !list) return;
+
+    yearInput.value = pendingLunchSchedule.year;
+    monthInput.value = pendingLunchSchedule.month;
+    const { sheetGrams, eatGrams } = getRiceConfig();
+    if (badge) badge.textContent = `ご飯 ${sheetGrams}g→${eatGrams}g`;
+
+    const y = pendingLunchSchedule.year;
+    const m = pendingLunchSchedule.month;
+
+    list.innerHTML = pendingLunchSchedule.items.map((item, idx) => {
+      const valid = isValidDateParts(y, m, item.day);
+      const ds = valid ? buildDateStr(y, m, item.day) : '';
+      const wd = valid ? getWeekdayLabelJP(ds) : '?';
+      const isWd = valid ? isWeekdayDate(ds) : false;
+      const adj = calcAdjustedLunch(item);
+      const isChecked = item.checked && isWd;
+
+      return `
+        <div style="border:1px solid ${isWd ? '#e2e8f0' : '#fecaca'};background:${isWd ? '#fff' : '#fef2f2'};border-radius:10px;padding:9px 10px;">
+          <div style="display:flex;align-items:center;gap:8px;margin-bottom:6px;">
+            <input type="checkbox" ${isChecked ? 'checked' : ''} data-ls-check="${idx}" style="width:18px;height:18px;accent-color:#059669;flex-shrink:0;" />
+            <span style="font-size:12px;font-weight:800;color:${isWd ? '#0f172a' : '#b91c1c'};min-width:68px;">${m}/${item.day}（${wd}）${!isWd ? '土日' : ''}</span>
+            <input type="text" value="${escapeHtml(item.name)}" data-ls-name="${idx}" style="flex:1;min-width:0;padding:5px 7px;border:1px solid #cbd5e1;border-radius:6px;font-size:12px;" />
+          </div>
+          <div style="display:grid;grid-template-columns:1.25fr 0.75fr;gap:6px;align-items:center;margin-bottom:5px;">
+            <select data-ls-ricetype="${idx}" style="padding:5px 6px;border:1px solid #cbd5e1;border-radius:6px;font-size:11px;background:#fff;">
+              <option value="normal" ${item.riceType === 'normal' ? 'selected' : ''}>通常ご飯(${sheetGrams}g→${eatGrams}g)</option>
+              <option value="half" ${item.riceType === 'half' ? 'selected' : ''}>半ライス(${Math.round(sheetGrams / 2)}g→${Math.min(eatGrams, Math.round(sheetGrams / 2))}g)</option>
+              <option value="no_rice" ${item.riceType === 'no_rice' ? 'selected' : ''}>ご飯なし(${sheetGrams}g→0g)</option>
+              <option value="as_is" ${item.riceType === 'as_is' ? 'selected' : ''}>表通り(調整なし)</option>
+              <option value="none" ${item.riceType === 'none' ? 'selected' : ''}>パン・弁当(調整なし)</option>
+            </select>
+            <div style="display:flex;align-items:center;gap:4px;">
+              <span style="font-size:10px;color:#64748b;">表</span>
+              <input type="number" value="${item.baseCal}" data-ls-cal="${idx}" style="width:62px;padding:4px 5px;border:1px solid #cbd5e1;border-radius:6px;font-size:12px;" />
+              <span style="font-size:10px;color:#64748b;">kcal</span>
+            </div>
+          </div>
+          <div style="font-size:11px;color:#065f46;background:#ecfdf5;padding:4px 8px;border-radius:6px;">
+            調整後: <strong>${adj.calories} kcal</strong>（P:${adj.p}g / F:${adj.f}g / C:${adj.c}g ｜ P${adj.pRatio}% F${adj.fRatio}% C${adj.cRatio}%）
+          </div>
+        </div>
+      `;
+    }).join('');
+  }
+
+  function openEditLunchModal(dateStr) {
+    const entry = state.weekdayLunches[dateStr];
+    if (!entry) return;
+    const wd = getWeekdayLabelJP(dateStr);
+    $('#edit-lunch-title').textContent = `🍱 ${dateStr.slice(5)}（${wd}）の昼食を編集`;
+    $('#edit-lunch-date').value = dateStr;
+    $('#edit-lunch-name').value = entry.name || '';
+    $('#edit-lunch-ricetype').value = entry.riceType || 'normal';
+    $('#edit-lunch-basecal').value = entry.baseCal || 0;
+    $('#edit-lunch-basep').value = entry.baseP || 0;
+    $('#edit-lunch-basef').value = entry.baseF || 0;
+    $('#edit-lunch-basec').value = entry.baseC || 0;
+    openModal('modal-edit-lunch');
+  }
+
   function openMealModal(opts = {}) {
     currentMealDraftPhoto = opts.photo || '';
     currentMealDraftBreakdown = opts.breakdown || [];
@@ -1465,6 +2023,43 @@ ${NUTRITION_SYSTEM_RULE}
   }
 
   // ================= 連動トグル処理 =================
+  function toggleLinkedLunch(dateStr) {
+    const entry = state.weekdayLunches[dateStr];
+    if (!entry) return;
+    const adj = calcAdjustedLunch(entry);
+
+    if (!state.dailyLogs[dateStr]) state.dailyLogs[dateStr] = [];
+    const logs = state.dailyLogs[dateStr];
+    const existingIdx = logs.findIndex(x => x.fromLunchDate === dateStr);
+
+    if (existingIdx >= 0) {
+      logs.splice(existingIdx, 1);
+      showToast('献立表の昼食チェックを解除しました');
+    } else {
+      logs.push({
+        id: 'lunch_' + Date.now(),
+        timing: 'lunch',
+        name: buildLunchLogName(entry, adj),
+        calories: adj.calories,
+        p: adj.p,
+        f: adj.f,
+        c: adj.c,
+        breakdown: [
+          {
+            item: `献立表ベース ${adj.baseCal}kcal (${adj.riceLabel})`,
+            grams: 0,
+            calories: adj.calories
+          }
+        ],
+        photo: '',
+        fromLunchDate: dateStr
+      });
+      showToast(`昼食（${adj.calories} kcal・${adj.riceLabel}）を記録しました`);
+    }
+    saveState();
+    renderAll();
+  }
+
   function toggleLinkedDinner(dayKey) {
     const week = getCurrentWeekMap();
     const dayInfo = week.find(w => w.key === dayKey);
@@ -1500,13 +2095,13 @@ ${NUTRITION_SYSTEM_RULE}
 
   // ================= イベント登録 =================
   function bindEvents() {
-    ensureCommuteUI();
+    ensureDynamicUI();
 
     const tabTitles = {
       meals: ['食事管理', 'AI検索＆成分表ベース計算'],
       menu: ['夕食献立（月〜日）', '手持ち食材から必要な曜日だけ作成'],
       history: ['推移・履歴', '日別カロリー・PFC・体重ログ'],
-      settings: ['食材・設定', 'レシート読込・身体データ・API設定']
+      settings: ['食材・設定', 'レシート読込・献立表・身体データ']
     };
 
     $$('.nav-item').forEach(btn => {
@@ -1547,12 +2142,164 @@ ${NUTRITION_SYSTEM_RULE}
     $('#commute-trip-toggle').addEventListener('click', e => {
       const btn = e.target.closest('[data-trip]');
       if (!btn) return;
-      const trip = btn.dataset.trip; // 'round' | 'oneway'
+      const trip = btn.dataset.trip;
       state.commuteLogs[selectedDateStr] = trip;
       saveState();
       renderAll();
       const cal = getCommuteCaloriesForDate(selectedDateStr);
       showToast(`自転車通勤（${trip === 'round' ? '往復' : '片道'} +${cal} kcal）に切り替えました`);
+    });
+
+    // 平日昼食（献立表）連動ボックス内イベント
+    $('#linked-lunch-box').addEventListener('click', e => {
+      if (e.target.closest('#btn-toggle-linked-lunch')) {
+        toggleLinkedLunch(selectedDateStr);
+        return;
+      }
+      if (e.target.closest('#btn-quick-lunch-album')) {
+        $('#input-lunch-sheet-album').click();
+        return;
+      }
+      if (e.target.closest('#btn-edit-today-lunch')) {
+        openEditLunchModal(selectedDateStr);
+        return;
+      }
+      const rtBtn = e.target.closest('[data-lunch-ricetype]');
+      if (rtBtn && state.weekdayLunches[selectedDateStr]) {
+        state.weekdayLunches[selectedDateStr].riceType = rtBtn.dataset.lunchRicetype;
+        syncLoggedLunchForDate(selectedDateStr);
+        saveState();
+        renderAll();
+        const adj = calcAdjustedLunch(state.weekdayLunches[selectedDateStr]);
+        showToast(`${adj.riceLabel}（${adj.calories} kcal）に変更しました`);
+      }
+    });
+
+    // 献立表写真アップロード（設定タブ＆食事管理タブ共通）
+    $('#btn-lunch-sheet-camera').addEventListener('click', () => $('#input-lunch-sheet-camera').click());
+    $('#btn-lunch-sheet-album').addEventListener('click', () => $('#input-lunch-sheet-album').click());
+    $('#input-lunch-sheet-camera').addEventListener('change', e => {
+      if (e.target.files[0]) analyzeLunchSchedulePhoto(e.target.files[0]);
+      e.target.value = '';
+    });
+    $('#input-lunch-sheet-album').addEventListener('change', e => {
+      if (e.target.files[0]) analyzeLunchSchedulePhoto(e.target.files[0]);
+      e.target.value = '';
+    });
+
+    // 献立表確認モーダル内イベント
+    $('#lunch-import-year').addEventListener('change', e => {
+      pendingLunchSchedule.year = parseInt(e.target.value, 10) || new Date().getFullYear();
+      renderLunchScheduleConfirmModal();
+    });
+    $('#lunch-import-month').addEventListener('change', e => {
+      pendingLunchSchedule.month = Math.max(1, Math.min(12, parseInt(e.target.value, 10) || 1));
+      renderLunchScheduleConfirmModal();
+    });
+    $('#lunch-extracted-list').addEventListener('change', e => {
+      const chk = e.target.closest('[data-ls-check]');
+      if (chk) {
+        pendingLunchSchedule.items[Number(chk.dataset.lsCheck)].checked = chk.checked;
+        return;
+      }
+      const nameEl = e.target.closest('[data-ls-name]');
+      if (nameEl) {
+        pendingLunchSchedule.items[Number(nameEl.dataset.lsName)].name = nameEl.value.trim();
+        return;
+      }
+      const rtEl = e.target.closest('[data-ls-ricetype]');
+      if (rtEl) {
+        pendingLunchSchedule.items[Number(rtEl.dataset.lsRicetype)].riceType = rtEl.value;
+        renderLunchScheduleConfirmModal();
+        return;
+      }
+      const calEl = e.target.closest('[data-ls-cal]');
+      if (calEl) {
+        const idx = Number(calEl.dataset.lsCal);
+        const item = pendingLunchSchedule.items[idx];
+        const newCal = Math.max(50, Math.round(Number(calEl.value) || item.baseCal));
+        const ratio = item.baseCal > 0 ? newCal / item.baseCal : 1;
+        item.baseCal = newCal;
+        item.baseP = +(item.baseP * ratio).toFixed(1);
+        item.baseF = +(item.baseF * ratio).toFixed(1);
+        item.baseC = +(item.baseC * ratio).toFixed(1);
+        renderLunchScheduleConfirmModal();
+      }
+    });
+
+    $('#btn-confirm-lunch-schedule').addEventListener('click', () => {
+      const y = pendingLunchSchedule.year;
+      const m = pendingLunchSchedule.month;
+      let savedCount = 0;
+
+      pendingLunchSchedule.items.forEach(item => {
+        if (!item.checked || !item.name) return;
+        if (!isValidDateParts(y, m, item.day)) return;
+        const ds = buildDateStr(y, m, item.day);
+        if (!isWeekdayDate(ds)) return; // 平日（月〜金）のみ登録
+
+        state.weekdayLunches[ds] = {
+          name: item.name,
+          baseCal: item.baseCal,
+          baseP: item.baseP,
+          baseF: item.baseF,
+          baseC: item.baseC,
+          riceType: item.riceType
+        };
+        syncLoggedLunchForDate(ds);
+        savedCount++;
+      });
+
+      saveState();
+      closeModal('modal-lunch-schedule');
+      renderAll();
+      showToast(`平日の昼食を ${savedCount} 日分登録しました`);
+    });
+
+    // 設定タブ：登録済み平日昼食一覧の開閉・編集・全削除
+    $('#btn-toggle-lunch-list').addEventListener('click', () => {
+      $('#registered-lunch-list').classList.toggle('hidden');
+    });
+    $('#registered-lunch-list').addEventListener('click', e => {
+      const btn = e.target.closest('[data-edit-lunch-date]');
+      if (btn) openEditLunchModal(btn.dataset.editLunchDate);
+    });
+    $('#btn-clear-lunch-schedule').addEventListener('click', () => {
+      if (!confirm('登録されている献立表の平日昼食をすべて削除しますか？')) return;
+      state.weekdayLunches = {};
+      saveState();
+      renderAll();
+      showToast('献立表の平日昼食をすべて削除しました');
+    });
+
+    // 単日昼食編集モーダル保存・削除
+    $('#btn-save-edit-lunch').addEventListener('click', () => {
+      const ds = $('#edit-lunch-date').value;
+      const name = $('#edit-lunch-name').value.trim();
+      if (!ds || !name) { showToast('メニュー名を入力してください'); return; }
+      state.weekdayLunches[ds] = {
+        name,
+        riceType: $('#edit-lunch-ricetype').value,
+        baseCal: Math.max(50, Math.round(Number($('#edit-lunch-basecal').value) || 0)),
+        baseP: Math.max(0, Number($('#edit-lunch-basep').value) || 0),
+        baseF: Math.max(0, Number($('#edit-lunch-basef').value) || 0),
+        baseC: Math.max(0, Number($('#edit-lunch-basec').value) || 0)
+      };
+      syncLoggedLunchForDate(ds);
+      saveState();
+      closeModal('modal-edit-lunch');
+      renderAll();
+      showToast('昼食メニューを更新しました');
+    });
+
+    $('#btn-delete-edit-lunch').addEventListener('click', () => {
+      const ds = $('#edit-lunch-date').value;
+      if (!ds) return;
+      delete state.weekdayLunches[ds];
+      saveState();
+      closeModal('modal-edit-lunch');
+      renderAll();
+      showToast('この日の献立表昼食を削除しました');
     });
 
     $('#linked-dinner-box').addEventListener('click', e => {
@@ -1878,6 +2625,12 @@ ${NUTRITION_SYSTEM_RULE}
         p.commuteMinutes = Math.max(5, parseInt($('#prof-commute-mins').value, 10) || 30);
         p.commuteAutoWeekday = $('#prof-commute-auto-weekday').checked;
       }
+      if ($('#prof-lunch-sheet-rice')) {
+        p.lunchSheetRiceGrams = Math.max(50, Math.min(600, parseInt($('#prof-lunch-sheet-rice').value, 10) || 260));
+        const rawEat = parseInt($('#prof-lunch-eat-rice').value, 10);
+        p.lunchEatRiceGrams = Number.isNaN(rawEat) ? 100 : Math.max(0, Math.min(600, rawEat));
+        syncAllLoggedLunches();
+      }
       saveState();
       renderAll();
     };
@@ -1885,7 +2638,8 @@ ${NUTRITION_SYSTEM_RULE}
     [
       '#prof-weight', '#prof-height', '#prof-age', '#prof-gender',
       '#prof-activity', '#prof-goal', '#prof-manual-toggle', '#prof-manual-cal',
-      '#prof-dinner-ratio', '#prof-commute-dist', '#prof-commute-mins', '#prof-commute-auto-weekday'
+      '#prof-dinner-ratio', '#prof-commute-dist', '#prof-commute-mins', '#prof-commute-auto-weekday',
+      '#prof-lunch-sheet-rice', '#prof-lunch-eat-rice'
     ].forEach(sel => {
       const el = $(sel);
       if (el) el.addEventListener('change', bindProfileUpdate);
